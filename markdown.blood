@@ -1,0 +1,162 @@
+namespace vamp_markdown
+
+pub const MAX_SOURCE: u64 = 131_072
+pub const MAX_HTML: u64 = 1_048_576
+
+@derive(Copy, Eq)
+pub enum RenderError { SourceSize, OutputSize, Markup }
+
+priv fn string(bytes: [u8]) -> str { std.bytes.to_str(bytes) ?? "" }
+
+/// Destinations are already entity-decoded by md. Keep only root-relative
+/// paths, same-page fragments and absolute HTTPS links without userinfo.
+priv fn target(bytes: [u8], safe: bool, www: bool = false) -> Option<str> {
+    if !safe || bytes.is_empty() || bytes.len() > 2048 { return .None }
+    for c in bytes {
+        if c <= 32 || c == 127 || c == '\\' { return .None }
+    }
+    let value = string(bytes)
+    if value.starts_with("#") || (value.starts_with("/") && !value.starts_with("//")) {
+        return .Some(value)
+    }
+    let href = if www { "https://$value" } else { value }
+    if !href.starts_with("https://") || href.starts_with("https:///") { return .None }
+    let url = std.url.parse(href) ?? return .None
+    if !url.username().is_empty() || !url.password().is_empty() { return .None }
+    .Some(url.href())
+}
+
+priv fn tag_name(tag: md.Tag) -> str {
+    match tag { .Em => "em", .Strong => "strong", .Del => "del" }
+}
+
+priv struct InlineState {
+    images: u64 = 0
+    links: Vec<bool> = []
+}
+
+priv fn inline_event(mut out: html.Buffer, mut state: InlineState, event: md.Inline) {
+    if out.len() > MAX_HTML { return }
+    match event {
+        .Text { text } | .Html { text } => out.text(string(text)),
+        .Code { text } => out.element("code", [], string(text)),
+        .Break { kind: .Soft } => out.text("\n"),
+        .Break { kind: .Hard } => out.void_element("br", []),
+        .Open { tag } => out.open(tag_name(tag), []),
+        .Close { tag } => out.close(tag_name(tag)),
+        .Image { .. } => { state.images += 1 },
+        .EndImage => { state.images -= 1 },
+        .Link { dest, safe, .. } => {
+            if state.images == 0 && target(dest, safe) is .Some(url) {
+                out.open("a", [("href", url)])
+                state.links.push(true)
+            } else { state.links.push(false) }
+        },
+        .EndLink => if state.links.pop() ?? false { out.close("a") },
+        .Autolink { text, safe, kind } => {
+            if state.images == 0 && target(text, safe, kind == .Www) is .Some(url) {
+                out.element("a", [("href", url)], string(text))
+            } else { out.text(string(text)) }
+        },
+    }
+}
+
+priv fn inlines(mut out: html.Buffer, mut parser: md.Inlines, source: [u8], cell: bool = false) {
+    let state = InlineState {}
+    if cell {
+        parser.parse_cell(source, |event| { inline_event(mut out, mut state, event) })
+    } else {
+        parser.parse(source, |event| { inline_event(mut out, mut state, event) })
+    }
+}
+
+priv fn table(mut out: html.Buffer, mut parser: md.Inlines, source: [u8], columns: [md.TableColumn], body: u64) {
+    out.open("table", [])
+    out.open("thead", [])
+    out.open("tr", [])
+    for column in columns {
+        if out.len() > MAX_HTML { return }
+        out.open("th", [])
+        inlines(mut out, mut parser, column.cell.slice(source), true)
+        out.close("th")
+    }
+    out.close("tr")
+    out.close("thead")
+    out.open("tbody", [])
+    let start = body
+    let cells: Vec<md.Span> = []
+    while start < source.len() {
+        let end = std.bytes.find_byte(source, start, source.len(), 10u8)
+        let row = source[start..end]
+        md.split_table_row(row, mut cells)
+        out.open("tr", [])
+        for i in 0..columns.len() {
+            if out.len() > MAX_HTML { return }
+            out.open("td", [])
+            if i < cells.len() { inlines(mut out, mut parser, cells[i].slice(row), true) }
+            out.close("td")
+        }
+        out.close("tr")
+        start = end + 1
+    }
+    out.close("tbody")
+    out.close("table")
+}
+
+priv fn blocks(mut out: html.Buffer, batch: md.Batch, mut parser: md.Inlines) {
+    for i in 0..batch.events.len() {
+        if out.len() > MAX_HTML { return }
+        match batch.events[i] {
+            .Heading { level, text } => {
+                let tag = "h$level"
+                out.open(tag, [])
+                inlines(mut out, mut parser, text.slice(batch.text))
+                out.close(tag)
+            },
+            .Para { text, .. } => {
+                let tight = md.is_tight_para(batch.events, i)
+                if !tight { out.open("p", []) }
+                inlines(mut out, mut parser, text.slice(batch.text))
+                if !tight { out.close("p") }
+            },
+            .Quote { count } => { for _ in 0..count { out.open("blockquote", []) } },
+            .EndQuote { count } => { for _ in 0..count { out.close("blockquote") } },
+            .Item { kind, position, task } => {
+                if position is .First { .. } {
+                    if kind is .Ordered { start } { out.open("ol", [("start", "$start")]) }
+                    else { out.open("ul", []) }
+                }
+                out.open("li", [])
+                if task == .Checked { out.text("[x] ") }
+                if task == .Unchecked { out.text("[ ] ") }
+            },
+            .EndItem => out.close("li"),
+            .EndList { kind, count } => {
+                for _ in 0..count {
+                    out.close("li")
+                    out.close(if kind == .Bullet { "ul" } else { "ol" })
+                }
+            },
+            .Code { text, .. } => {
+                out.open("pre", [])
+                out.element("code", [], string(text.slice(batch.text)))
+                out.close("pre")
+            },
+            .Raw { text } => out.element("p", [], string(text.slice(batch.text))),
+            .Rule => out.void_element("hr", []),
+            .Table { text, layout } => {
+                table(mut out, mut parser, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body)
+            },
+        }
+    }
+}
+
+/// Render documentation as a typed HTML fragment. No caller-controlled
+/// element names, raw HTML insertion, image fetches or extension callbacks.
+pub fn render(source: str) -> html.Html fails { RenderError } {
+    if source.len() > MAX_SOURCE { fail .SourceSize }
+    let out = html.Buffer.new()
+    md.parse_events(source, .Gfm, |batch, mut parser| { blocks(mut out, batch, mut parser) })
+    if out.len() > MAX_HTML { fail .OutputSize }
+    out.finish_strict() ?? fail RenderError.Markup
+}

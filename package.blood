@@ -1,0 +1,9 @@
+Package {
+    name: "vamp_markdown"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "md", source: .Blood },
+        Dep { name: "html", source: .Blood }
+    ]
+}

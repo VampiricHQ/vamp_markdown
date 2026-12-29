@@ -1,0 +1,65 @@
+namespace vamp_markdown
+
+test "GFM docs support tables, emphasis and links in table cells" {
+    let source = "# Handbook\n\n| Item | Status |\n| --- | --- |\n| [Tasks](/tasks) | **Ready** |\n"
+    let page = render(source)?
+    assert page.as_str().contains("<h1>Handbook</h1>")
+    assert page.as_str().contains("<table><thead><tr><th>Item</th><th>Status</th></tr></thead>")
+    assert page.as_str().contains("<tbody><tr><td><a href=\"/tasks\">Tasks</a></td><td><strong>Ready</strong></td></tr></tbody>")
+}
+
+test "raw tags remain escaped in blocks, prose and code" {
+    let source = "<div class=\"banner\">A & B</div>\n\nWith <b>bold</b> and `<i>code</i>`.\n\n```html\n<p>example</p>\n```"
+    let page = render(source)?
+    let markup = page.as_str()
+    assert !markup.contains("<div") && !markup.contains("<b>") && !markup.contains("<i>")
+    assert markup.contains("&lt;div") && markup.contains("A &amp; B")
+    assert markup.contains("&lt;b&gt;bold&lt;/b&gt;")
+    assert markup.contains("<code>&lt;i&gt;code&lt;/i&gt;</code>")
+    assert markup.contains("<pre><code>&lt;p&gt;example&lt;/p&gt;")
+}
+
+test "unsafe schemes, embedded credentials and network paths retain only their labels" {
+    for dest in ["javascript:foo", "JavAsCriPt:foo", "j&#x61;vascript:foo", "data:text/html,hello", "file:///tmp",
+                 "http://insecure.example/", "//external.example/", "/&#92;elsewhere", "https://user:pw@docs.example/"] {
+        let page = render("[Guide]($dest)")?
+        assert page.as_str() == "<p>Guide</p>"
+    }
+    let page = render("[Guide][ref]\n\n[ref]: javascript:foo")?
+    assert page.as_str() == "<p>Guide</p>"
+}
+
+test "only local paths, fragments and HTTPS links receive anchors" {
+    let page = render("[Open](/page?a=1&b=2) [Jump](#here) https://docs.example/start <mailto:reader@example.com>")?
+    let markup = page.as_str()
+    assert markup.contains("href=\"/page?a=1&amp;b=2\"")
+    assert markup.contains("href=\"#here\"") && markup.contains("href=\"https://docs.example/start\"")
+    assert !markup.contains("href=\"mailto:") && markup.count("<a ") == 3
+}
+
+test "images never load remote content and link titles stay out of attributes" {
+    let page = render("![Cover](https://cdn.example/cover.png) [Guide](/guide \"optional title\")")?
+    assert page.as_str() == "<p>Cover <a href=\"/guide\">Guide</a></p>"
+}
+
+test "lists and quotes retain their structure and tasks are inert" {
+    let page = render("> - [x] **Read**\n> - [ ] ~~Write~~\n\n3. Third\n4. Fourth\n\n---\n")?
+    let markup = page.as_str()
+    assert markup.contains("<blockquote><ul><li>[x] <strong>Read</strong></li><li>[ ] <del>Write</del></li></ul></blockquote>")
+    assert markup.contains("<ol start=\"3\"><li>Third</li><li>Fourth</li></ol>")
+    assert markup.contains("<hr>") && !markup.contains("<input")
+}
+
+test "escaped pipes and absent cells use the header shape" {
+    let page = render("| A | B |\n|---|---|\n| x \\| y | a |\n| q |\n| c | d | extra |")?
+    let markup = page.as_str()
+    assert markup.contains("<td>x | y</td><td>a</td>")
+    assert markup.contains("<td>q</td><td></td>") && !markup.contains("extra")
+}
+
+test "source and rendered size limits reject documents without returning partial HTML" {
+    assert (try render(std.text.repeat("a", MAX_SOURCE + 1))) is .Err(.SourceSize)
+    let links = std.text.repeat("[x][long] ", 1200)
+    let url = std.text.repeat("a", 1024)
+    assert (try render("$links\n\n[long]: /$url")) is .Err(.OutputSize)
+}
