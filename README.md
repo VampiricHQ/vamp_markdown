@@ -4,6 +4,8 @@ Render documentation into a typed `html.Html` fragment with Blood 0.0.24. This p
 
 ## Install
 
+The CLI skips the [local setup](https://github.com/VampiricHQ/web/blob/main/CONTRIBUTING.md#extension-setup) prompt because [setup.blood](setup.blood) declares no tasks. Supply Markdown directly to the renderer. It processes the text in memory.
+
 From a generated Vampiric app, install the tagged release.
 
 ```sh

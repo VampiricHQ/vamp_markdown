@@ -1,0 +1,5 @@
+namespace vamp_markdown.setup
+
+pub const SUMMARY: str = ""
+
+// Markdown rendering works in memory.
